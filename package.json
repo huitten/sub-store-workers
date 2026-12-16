@@ -5,6 +5,7 @@
   "private": true,
   "scripts": {
     "build": "node esbuild.js",
+    "check:contracts": "node scripts/check-contracts.js",
     "test": "mocha \"src/test/**/*.spec.js\" --require @babel/register --recursive",
     "dev": "wrangler dev",
     "deploy": "npm run build && wrangler deploy",

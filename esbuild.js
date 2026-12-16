@@ -110,7 +110,95 @@ const aliasPlugin = {
     },
 };
 
-/** 插件：eval 重写 */
+/** 提取源码里的顶层导出名（够用即可，不追求完整 AST） */
+function exportNames(src) {
+    const names = new Set();
+    if (/^\s*export\s+default\b/m.test(src)) names.add('default');
+    for (const m of src.matchAll(
+        /^\s*export\s+(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/gm,
+    )) {
+        names.add(m[1]);
+    }
+    for (const m of src.matchAll(
+        /^\s*export\s+(?:class|const|let|var)\s+([A-Za-z_$][\w$]*)/gm,
+    )) {
+        names.add(m[1]);
+    }
+    for (const m of src.matchAll(/export\s*\{([\s\S]*?)\}\s*(?:from\s*['"][^'"]+['"])?;?/g)) {
+        for (const part of m[1].split(',')) {
+            const seg = part.trim();
+            if (!seg) continue;
+            const asMatch = seg.match(/\bas\s+([A-Za-z_$][\w$]*)$/);
+            const name = asMatch ? asMatch[1] : seg.split(/\s+/).pop();
+            if (name) names.add(name);
+        }
+    }
+    return names;
+}
+
+/**
+ * 导出守卫：任何「对上游源码做文本变换」的地方，变换后导出的名字不能变少。
+ * 少一个就说明变换把上游新增的具名导出吞了 —— 这正是 peggy 那次事故的形态，
+ * 而且它在构建期是静默的，必须在变换处当场拦住。
+ */
+function assertExportsPreserved(before, after, label) {
+    const lost = [...exportNames(before)].filter((n) => !exportNames(after).has(n));
+    if (lost.length) {
+        throw new Error(
+            `[exports-guard] ${label}: 变换后丢失导出 ${lost.join(', ')}`,
+        );
+    }
+}
+
+/**
+ * 上游文件定点补丁表。
+ *
+ * 以前这些差异是靠 src/ 下的整份同名文件覆盖实现的，上游一改就把差异带旧、
+ * 把新逻辑吞掉（token.js 缺导出、peggy 丢具名导出都是这么来的）。
+ * 现在改成：上游源码原样读取，只在这里做定点字符串替换；
+ * 替换不命中就直接构建失败，不会静默产出一个「半旧」的包。
+ *
+ * key 用相对 backend/src 的路径，正斜杠分隔。
+ */
+const UPSTREAM_PATCHES = {
+    // Workers 环境自带 TextEncoder，不需要 polyfill 包
+    'core/app.js': [
+        {
+            why: '去掉 fastestsmallesttextencoderdecoder polyfill 导入',
+            find: /import 'fastestsmallesttextencoderdecoder';\n/,
+            replace: '',
+        },
+    ],
+    // Workers 版分享令牌：允许签发 + 重复 token 幂等覆盖
+    'restful/token.js': [
+        {
+            why: '允许在 Workers 环境签发分享令牌（上游只允许 Node）',
+            find: /    if \(!ENV\(\)\.isNode && !ENV\(\)\.isSubsCheckPro\) \{[\s\S]*?\n    \}\n/,
+            replace:
+                '    // Workers 版：允许签发分享令牌，不做 isNode 限制\n',
+        },
+        {
+            why: '重复 token 改为幂等覆盖（KV cacheTtl 会让前端 DELETE+POST 读到旧数据）',
+            find: /        const tokens = \$\.read\(TOKENS_KEY\) \|\| \[\];\n        if \(\n            tokens\.find\(\n                \(item\) =>\n                    item\.token === token &&\n                    item\.type === type &&\n                    item\.name === name,\n            \)\n        \) \{\n            throw new RequestInvalidError\(\n                'DUPLICATE_TOKEN',\n[\s\S]*?\n            \);\n        \}\n/,
+            replace: `        // Workers 版：KV 的 cacheTtl 可能让 DELETE+POST 读到旧数据，
+        // 遇到重复 token 先删旧的再插入，保持幂等
+        const tokens = $.read(TOKENS_KEY) || [];
+        const existingIndex = tokens.findIndex(
+            (item) =>
+                item.token === token &&
+                item.type === type &&
+                item.name === name,
+        );
+        if (existingIndex >= 0) {
+            tokens.splice(existingIndex, 1);
+            $.write(tokens, TOKENS_KEY);
+        }
+`,
+        },
+    ],
+};
+
+/** 插件：上游源码变换（定点补丁 + eval 重写） */
 const evalRewritePlugin = {
     name: 'eval-rewrite',
     setup(build) {
@@ -120,6 +208,24 @@ const evalRewritePlugin = {
 
             const original = fs.readFileSync(args.path, 'utf8');
             let contents = original;
+
+            // 上游定点补丁（替代整份 shadow 拷贝）
+            const rel = path
+                .relative(ORIGINAL_SRC, args.path)
+                .split(path.sep)
+                .join('/');
+            for (const patch of UPSTREAM_PATCHES[rel] ?? []) {
+                const before = contents;
+                contents = contents.replace(patch.find, () => patch.replace);
+                if (contents === before) {
+                    throw new Error(
+                        `[upstream-patch] ${rel}: 补丁未命中 —— ${patch.why}。` +
+                            `上游这段代码结构变了，请更新 esbuild.js 里的补丁。`,
+                    );
+                }
+                assertExportsPreserved(before, contents, `upstream-patch ${rel}`);
+                console.log(`[upstream-patch] ${rel}: ${patch.why}`);
+            }
 
             // eval(require) → require
             contents = contents.replace(
@@ -231,27 +337,51 @@ const peggyPrecompilePlugin = {
 
                 try {
                     const peggy = require('peggy');
-                    // 生成解析器源码
+                    // 构建期生成解析器源码
                     const parserSource = peggy.generate(grammar, {
                         output: 'source',
                         format: 'commonjs',
                     });
 
-                    // 构建替代模块
-                    const contents = `
-let parser;
-export default function getParser() {
-    if (!parser) {
-        parser = (function() {
-            var module = { exports: {} };
-            var exports = module.exports;
-            ${parserSource}
-            return module.exports;
-        })();
-    }
-    return parser;
-}
-`;
+                    // 就地替换，而不是整份重写模块：
+                    // 只把 peggy 运行时依赖换成预编译结果，文件里其余内容
+                    // （getParser 的 options 透传、setLoonInterfaceOption 之类的
+                    // 具名导出、辅助函数）全部原样保留。整份重写会丢掉上游新增的
+                    // 具名导出和 parse 选项，构建报「No matching export」或线上解析异常。
+                    let contents = source;
+
+                    // 1) 去掉构建期的文法文本（预编译后不再需要）
+                    contents = contents.replace(
+                        grammarMatch[0],
+                        () => `const grammars = '';`,
+                    );
+
+                    // 2) 用预编译解析器替换 peggy 模块依赖
+                    const shim =
+                        `const peggy = (function () {\n` +
+                        `    const module = { exports: {} };\n` +
+                        `${parserSource}\n` +
+                        `    return { generate: () => module.exports };\n` +
+                        `})();`;
+
+                    const peggyImportRe =
+                        /import\s+peggy\s+from\s+['"]peggy['"];?/;
+                    if (peggyImportRe.test(contents)) {
+                        contents = contents.replace(
+                            peggyImportRe,
+                            () => shim,
+                        );
+                    } else {
+                        contents = `${shim}\n${contents}`;
+                    }
+
+                    // 3) 变换后的导出必须与上游一致（丢了就地失败）
+                    assertExportsPreserved(
+                        source,
+                        contents,
+                        `peggy-precompile ${path.basename(args.path)}`,
+                    );
+
                     console.log(
                         `[peggy-precompile] Pre-compiled: ${path.basename(args.path)}`,
                     );
