@@ -122,6 +122,11 @@ jobs:
         working-directory: Sub-Store/backend
         run: pnpm test
 
+      - name: Check workers/upstream contracts
+        if: steps.check.outputs.needed == 'true'
+        working-directory: sub-store-workers
+        run: node scripts/check-contracts.js
+
       - name: Install workers deps
         if: steps.check.outputs.needed == 'true'
         working-directory: sub-store-workers
